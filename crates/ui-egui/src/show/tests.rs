@@ -136,7 +136,7 @@ fn show_with_clip() -> (egui_kittest::Harness<'static, SlideApp>, ShapeId, Pos2,
             app.logic(ui.ctx());
             if let (Some(show), Some(d)) = (app.show.as_ref(), app.session.active()) {
                 let now = ui.input(|i| i.time);
-                seen.set(pointer_on_media_bar(ui.ctx(), ui, &d.doc, show, now));
+                seen.set(pointer_on_media_bar(ui.ctx(), ui, &d.doc, show, &app.media, now));
                 slide_seen.set(shown_slide_rect(ui, show, &d.doc));
             }
             app.ui(ui);
@@ -992,4 +992,78 @@ fn input_state_tracks_the_modes_that_move_show_click_targets() {
 
     show.blank = Some(Color32::BLACK);
     assert_ne!(show.input_state(), base, "a blank screen has no slide click targets");
+}
+
+/// A show on a two-slide deck whose slide 1 has clip 4000, set up by `tune`; slide 2 has other media
+/// under the same id (ids are only unique per slide).
+fn show_of_two_with(tune: impl FnOnce(&mut deckcraft_model::MediaClip)) -> egui_kittest::Harness<'static, SlideApp> {
+    let mut session = deckcraft_engine::Session::with_new();
+    session
+        .edit(|doc, _| {
+            let song = doc.add_media("song.wav", "audio/wav", silent_wav(10)).unwrap();
+            let other = doc.add_media("other.wav", "audio/wav", silent_wav(9)).unwrap();
+            let (w, h) = (doc.slide_size.width, doc.slide_size.height);
+            let shape = |clip| deckcraft_model::Shape {
+                id: ShapeId(4000),
+                xfrm: Some(deckcraft_geom::Xfrm::new(w * 0.2, h * 0.2, w * 0.6, h * 0.6)),
+                kind: deckcraft_model::ShapeKind::Media(clip),
+                ..Default::default()
+            };
+            let mut clip = deckcraft_model::MediaClip { media: song, volume: 1.0, duration_ms: 10_000, ..Default::default() };
+            tune(&mut clip);
+            let second = doc.slides[0].clone();
+            doc.slides.push(second);
+            std::sync::Arc::make_mut(&mut doc.slides[0]).shapes = vec![shape(clip)];
+            let other = deckcraft_model::MediaClip { media: other, volume: 1.0, duration_ms: 9_000, ..Default::default() };
+            std::sync::Arc::make_mut(&mut doc.slides[1]).shapes = vec![shape(other)];
+            Ok(())
+        })
+        .unwrap();
+    let mut app = SlideApp::new(session, crate::Services::default());
+    app.ui.presenter_view = false;
+    let mut harness = egui_kittest::Harness::builder().with_size(vec2(1000.0, 700.0)).with_step_dt(0.25).build_ui_state(
+        |ui, app: &mut SlideApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    harness.run_steps(3);
+    harness.state_mut().start_show(0, false);
+    harness.run_steps(3);
+    harness
+}
+
+#[test]
+fn a_click_where_a_hidden_clip_sits_advances_the_show() {
+    let mut harness = show_of_two_with(|c| c.hide_while_not_playing = true);
+    let middle = pos2(500.0, 350.0);
+    harness.hover_at(middle);
+    harness.run_steps(2);
+    click_at(&mut harness, middle);
+    harness.run_steps(2);
+    assert!(harness.state().media.ids().is_empty(), "nothing was started by the click");
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 1, "the click advanced");
+}
+
+#[test]
+fn audio_across_slides_survives_a_slide_that_reuses_its_id() {
+    let mut harness = show_of_two_with(|c| {
+        c.autoplay = true;
+        c.play_across_slides = true;
+    });
+    let song = deckcraft_model::MediaClip::clone(harness.state().media.clip(ShapeId(4000)).expect("the song started"));
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run_steps(3);
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 1);
+    let playing = |h: &egui_kittest::Harness<'static, SlideApp>| {
+        let media = &h.state().media;
+        media.ids().into_iter().filter(|id| media.is_playing(*id) && media.clip(*id).is_some_and(|c| c.media == song.media)).count()
+    };
+    assert_eq!(playing(&harness), 1, "the song carries on");
+    // The new slide's own clip is silent until started, and starting it leaves the song alone.
+    assert!(!harness.state().media.is_playing(ShapeId(4000)));
+    harness.key_press(egui::Key::ArrowLeft);
+    harness.run_steps(3);
+    assert_eq!(playing(&harness), 1, "back on its own slide, still one song");
 }

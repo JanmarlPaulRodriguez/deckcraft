@@ -29,6 +29,9 @@ struct Video {
 /// A voice started for one shape in one presentation.
 struct Owned {
     owner: Owner,
+    /// The id of the shape it was started for. The voice is filed under another id while the shown
+    /// slide has a different clip under this one (ids are only unique per slide).
+    home: ShapeId,
     clip: MediaClip,
     /// Address of the source bytes this voice was started with.
     source: usize,
@@ -195,6 +198,12 @@ impl MediaHost {
         self.status(id).is_some_and(|s| matches!(s.state, PlayState::Playing | PlayState::Loading))
     }
 
+    /// Whether `clip` on shape `id` is out of sight in a show: set to hide while not playing, and
+    /// not playing. It takes no click then.
+    pub fn hidden(&self, id: ShapeId, clip: &MediaClip) -> bool {
+        clip.hide_while_not_playing && !self.status(id).is_some_and(|s| s.state != PlayState::Ended)
+    }
+
     pub fn owner(&self, id: ShapeId) -> Option<Owner> {
         self.owners.get(&id).map(|o| o.owner)
     }
@@ -240,7 +249,36 @@ impl MediaHost {
             self.videos.remove(&id);
         }
         self.player.play(key(id), media_key as u64, &bytes, spec, from);
-        self.owners.insert(id, Owned { owner, clip: clip.clone(), source: media_key });
+        self.owners.insert(id, Owned { owner, home: id, clip: clip.clone(), source: media_key });
+    }
+
+    /// Make way for the clips of slide `index`: a voice playing across slides whose id that slide
+    /// uses for other media moves to a spare id, and moves back where its own id is free again.
+    pub fn carry_to(&mut self, doc: &Presentation, index: usize) {
+        let across: Vec<(ShapeId, ShapeId, deckcraft_model::MediaId)> =
+            self.owners.iter().filter(|(_, o)| o.clip.play_across_slides).map(|(id, o)| (*id, o.home, o.clip.media)).collect();
+        for (id, home, media) in across {
+            let taken = clip_on(doc, index, home).is_some_and(|c| c.media != media);
+            let to = if !taken {
+                home
+            } else if id != home {
+                continue;
+            } else {
+                // From just below the transition sound's id, downwards.
+                let Some(spare) = (1..u32::MAX).rev().map(ShapeId).find(|s| !self.owners.contains_key(s)) else { continue };
+                spare
+            };
+            if to == id || self.owners.contains_key(&to) {
+                continue;
+            }
+            self.player.rekey(key(id), key(to));
+            if let Some(o) = self.owners.remove(&id) {
+                self.owners.insert(to, o);
+            }
+            if let Some(v) = self.videos.remove(&id) {
+                self.videos.insert(to, v);
+            }
+        }
     }
 
     pub fn pause(&mut self, id: ShapeId) {
@@ -380,12 +418,6 @@ fn walk_clip(shapes: &[deckcraft_model::Shape], id: ShapeId) -> Option<MediaClip
         ShapeKind::Group { children, .. } => walk_clip(children, id),
         _ => None,
     })
-}
-
-/// Whether the voice `id`, playing `clip` (the clip it was started with), keeps playing on slide
-/// `to`: the clip plays across slides and `to` doesn't hold another clip under the same id.
-pub fn carries_over(clip: &MediaClip, doc: &Presentation, id: ShapeId, to: usize) -> bool {
-    clip.play_across_slides && clip_on(doc, to, id).is_none_or(|c| c.media == clip.media)
 }
 
 /// Media shapes directly on slide `index`: (id, box in slide points, clip).
@@ -701,29 +733,6 @@ mod tests {
         assert_eq!(find_clip(&doc, id, Some(9)).map(|c| c.media), Some(first.media), "a slide that doesn't exist");
     }
 
-    #[test]
-    fn a_clip_across_slides_stops_where_the_next_slide_reuses_its_id() {
-        let (mut doc, id, first) = deck(4000, wav_level(0.05, 0.5));
-        let playing = MediaClip { play_across_slides: true, ..first.clone() };
-        let mut plain = (*doc.slides[0]).clone();
-        plain.shapes.clear();
-        doc.slides.push(Arc::new(plain));
-        assert!(carries_over(&playing, &doc, id, 1), "a slide without that id");
-        // Slide 0 holds the same media under that id, without Play Across Slides: the voice that
-        // came from elsewhere goes on (its own clip decides), here and on the next slide.
-        assert!(carries_over(&playing, &doc, id, 0), "the same media under that id");
-        assert!(!carries_over(&first, &doc, id, 1), "a clip that doesn't play across slides");
-        let other = doc.add_media("two.wav", "audio/wav", wav_level(0.05, 0.25)).expect("media");
-        let mut reused = (*doc.slides[0]).clone();
-        reused.shapes.last_mut().expect("shape").kind = ShapeKind::Media(MediaClip { media: other, volume: 1.0, autoplay: true, ..first.clone() });
-        doc.slides.push(Arc::new(reused));
-        assert!(!carries_over(&playing, &doc, id, 2), "another clip under that id");
-        let mut host = MediaHost::new(None);
-        host.play(1, &doc, id, &playing, None, Owner::Show);
-        assert_eq!(host.clip(id), Some(&playing), "the voice keeps the clip it was started with");
-    }
-
-    /// Two 1×1 frames (black, then white), 100 ms each.
     fn two_frame_gif() -> Vec<u8> {
         let mut b = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff".to_vec();
         for pixel in [b"\x44\x01", b"\x4c\x01"] {
