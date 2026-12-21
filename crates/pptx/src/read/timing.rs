@@ -1,7 +1,7 @@
 //! Slide transitions (`p:transition`) and animations (`p:timing`).
 
 use deckcraft_model::anim::{AnimClass, AnimStart, Animation, BuildRole, TextBuild, Transition, build_filled, paragraph_build_roles};
-use deckcraft_model::{Shape, TextBody, find_shape};
+use deckcraft_model::{Shape, ShapeKind, TextBody, find_shape, find_shape_mut};
 
 use super::shapes::IdCtx;
 use super::{Imp, Part, dml};
@@ -92,6 +92,38 @@ fn max_dur(e: &El, depth: usize) -> Option<u32> {
         }
     }
     best
+}
+
+/// The playback settings of audio and video clips: PowerPoint keeps them in the timing tree
+/// (`p:video` / `p:audio`), not on the picture.
+pub fn media_playback(ctx: &IdCtx, timing: &El, shapes: &mut [Shape]) {
+    if let Some(tn) = timing.child("tnLst") {
+        media_nodes(ctx, tn, shapes, 0);
+    }
+}
+
+fn media_nodes(ctx: &IdCtx, e: &El, shapes: &mut [Shape], depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    for c in e.elements() {
+        if !(c.is("video") || c.is("audio")) {
+            media_nodes(ctx, c, shapes, depth + 1);
+            continue;
+        }
+        let Some(node) = c.child("cMediaNode") else { continue };
+        let Some(id) = node.path(&["tgtEl", "spTgt"]).and_then(|t| t.u32("spid")).and_then(|spid| ctx.lookup(spid)) else { continue };
+        let Some(ShapeKind::Media(clip)) = find_shape_mut(shapes, id).map(|s| &mut s.kind) else { continue };
+        // The schema's default volume is 50%.
+        let volume = node.f64("vol").filter(|v| v.is_finite()).unwrap_or(50_000.0) / 100_000.0;
+        clip.volume = if node.bool("mute").unwrap_or(false) { 0.0 } else { volume.clamp(0.0, 1.0) };
+        clip.play_across_slides = node.u32("numSld").is_some_and(|n| n > 1);
+        clip.hide_while_not_playing = !node.bool("showWhenStopped").unwrap_or(true);
+        clip.full_screen = c.bool("fullScrn").unwrap_or(false);
+        let ctn = node.child("cTn");
+        clip.loop_play = ctn.and_then(|t| t.attr("repeatCount")) == Some("indefinite");
+        clip.rewind = ctn.and_then(|t| t.attr("fill")) == Some("remove");
+    }
 }
 
 /// Flatten the timing tree into the Animation Pane list.
