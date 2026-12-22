@@ -366,6 +366,18 @@ impl Player {
         self.with(|m| m.voices.clear());
     }
 
+    /// Give voice `from` the key `to`, which no voice may hold yet. It keeps playing.
+    pub fn rekey(&mut self, from: u64, to: u64) {
+        self.with(|m| {
+            if m.voices.iter().any(|v| v.key == to) {
+                return;
+            }
+            if let Some(v) = m.voices.iter_mut().find(|v| v.key == from) {
+                v.key = to;
+            }
+        });
+    }
+
     /// Move voice `key` to `t` seconds (clamped to its played range).
     pub fn seek(&mut self, key: u64, t: f64) {
         self.with(|m| {

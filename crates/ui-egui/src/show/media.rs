@@ -1,5 +1,6 @@
 use super::render::fit;
 use super::{Click, HitShape, Hyperlink, Presentation, Rect, ShapeId, Show, SlideApp, Ui, pos2, vec2};
+use crate::media::MediaHost;
 
 /// The media-host voice for slide transition sounds (no shape has this id).
 pub(crate) const TRANSITION_SOUND: ShapeId = ShapeId(u32::MAX);
@@ -18,11 +19,11 @@ pub(super) fn show_media(app: &mut SlideApp, show: &mut Show, doc_uid: u64, doc:
     // [Stop Previous Sound] ends a transition sound still playing.
     let stop_previous = trans.is_some_and(|t| t.stop_sound);
     let keep: Vec<ShapeId> = match cur {
-        Some(i) => app
+        Some(_) => app
             .media
             .ids()
             .into_iter()
-            .filter(|id| app.media.clip(*id).is_some_and(|c| crate::media::carries_over(c, doc, *id, i)))
+            .filter(|id| app.media.clip(*id).is_some_and(|c| c.play_across_slides))
             // A transition sound plays to its end, as in PowerPoint, unless the new slide has its own.
             .chain((sound.is_none() && !stop_previous).then_some(TRANSITION_SOUND).filter(|id| app.media.is_playing(*id)))
             .collect(),
@@ -33,6 +34,9 @@ pub(super) fn show_media(app: &mut SlideApp, show: &mut Show, doc_uid: u64, doc:
             app.media.stop(id);
         }
     }
+    if let Some(i) = cur {
+        app.media.carry_to(doc, i);
+    }
     if let Some(media) = sound {
         // Loop Until Next Sound: it repeats until another slide's sound or Stop Previous Sound.
         let clip = deckcraft_model::MediaClip { media, volume: 1.0, loop_play: sound_loop, ..Default::default() };
@@ -40,7 +44,8 @@ pub(super) fn show_media(app: &mut SlideApp, show: &mut Show, doc_uid: u64, doc:
     }
     if let Some(i) = cur {
         for (id, _, clip) in crate::media::slide_media(doc, i) {
-            if clip.autoplay && !keep.contains(&id) {
+            // A clip carried onto its own slide is already playing.
+            if clip.autoplay && app.media.clip(id).is_none_or(|c| c.media != clip.media) {
                 app.media.play(doc_uid, doc, id, &clip, None, crate::media::Owner::Show);
             }
         }
@@ -97,13 +102,15 @@ pub(super) fn media_bar_target(
     ctx: &egui::Context,
     doc: &Presentation,
     show: &Show,
+    host: &MediaHost,
     srect: Rect,
 ) -> Option<(ShapeId, deckcraft_model::MediaClip, Rect)> {
     if !doc.show.show_media_controls || show.pen || show.ended || show.blank.is_some() {
         return None;
     }
     let p = ctx.input(|i| i.pointer.hover_pos())?;
-    let items = slide_media_bars(srect, doc, show.state.slide);
+    let mut items = slide_media_bars(srect, doc, show.state.slide);
+    items.retain(|(id, clip, _, _)| !host.hidden(*id, clip));
     if let Some((id, clip, _, bar)) = items.iter().rev().find(|(_, _, _, bar)| bar.contains(p)) {
         return Some((*id, clip.clone(), *bar));
     }
@@ -112,17 +119,23 @@ pub(super) fn media_bar_target(
 }
 
 /// True when the pointer is on a visible playback bar, so that click must not advance the show.
-pub(super) fn pointer_on_media_bar(ctx: &egui::Context, ui: &Ui, doc: &Presentation, show: &Show, now: f64) -> bool {
+pub(super) fn pointer_on_media_bar(ctx: &egui::Context, ui: &Ui, doc: &Presentation, show: &Show, host: &MediaHost, now: f64) -> bool {
     if !doc.show.show_media_controls || !show.pointer_awake(now) || show.pen || show.ended || show.blank.is_some() {
         return false;
     }
     let Some(p) = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) else { return false };
     let srect = shown_slide_rect(ui, show, doc);
-    slide_media_bars(srect, doc, show.state.slide).iter().any(|(_, _, _, bar)| bar.contains(p))
+    slide_media_bars(srect, doc, show.state.slide).iter().any(|(id, clip, _, bar)| !host.hidden(*id, clip) && bar.contains(p))
 }
 
 /// The media shape under the pointer on the shown slide.
-pub(super) fn media_hit(ctx: &egui::Context, ui: &Ui, show: &Show, doc: &Presentation) -> Option<(ShapeId, deckcraft_model::MediaClip)> {
+pub(super) fn media_hit(
+    ctx: &egui::Context,
+    ui: &Ui,
+    show: &Show,
+    doc: &Presentation,
+    host: &MediaHost,
+) -> Option<(ShapeId, deckcraft_model::MediaClip)> {
     let p = ctx.input(|i| i.pointer.interact_pos())?;
     let full = ui.max_rect();
     let avail = if show.reading { Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - 34.0)) } else { full };
@@ -130,7 +143,7 @@ pub(super) fn media_hit(ctx: &egui::Context, ui: &Ui, show: &Show, doc: &Present
     let k = srect.width() / doc.slide_size.width.max(1.0) as f32;
     crate::media::slide_media(doc, show.state.slide).into_iter().rev().find_map(|(id, x, clip)| {
         let r = Rect::from_min_size(pos2(srect.min.x + x.x as f32 * k, srect.min.y + x.y as f32 * k), vec2(x.w as f32 * k, x.h as f32 * k));
-        r.contains(p).then_some((id, clip))
+        (r.contains(p) && !host.hidden(id, &clip)).then_some((id, clip))
     })
 }
 

@@ -138,11 +138,11 @@ fn handle_clicks(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, f: &Fr, out: 
         && show.zoom.is_none()
         && !show.zoom_arm
         && !show.reading_bar_hit(ctx)
-        && !pointer_on_media_bar(ctx, ui, doc, show, now);
+        && !pointer_on_media_bar(ctx, ui, doc, show, &app.media, now);
     // The button is drawn only while the pointer is awake; a hidden button takes no click.
     let gif_click =
         if clicked && on_slide && doc.show.show_media_controls && show.pointer_awake(now) { gif_hit(ctx, ui, show, doc_uid, doc, app) } else { None };
-    let media_click = if clicked && on_slide && gif_click.is_none() { media_hit(ctx, ui, show, doc) } else { None };
+    let media_click = if clicked && on_slide && gif_click.is_none() { media_hit(ctx, ui, show, doc, &app.media) } else { None };
     let under = if on_slide && gif_click.is_none() && media_click.is_none() { shapes_under_pointer(ctx, ui, show, doc, now) } else { None };
     let pointing = under.as_ref().is_some_and(|u| u.pick.is_some());
     if let Some(id) = gif_click {
@@ -178,7 +178,7 @@ fn handle_clicks(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, f: &Fr, out: 
         }
     } else if clicked && show.zoom.is_some() && !show.pen && !show.reading_bar_hit(ctx) {
         show.dismiss_zoom();
-    } else if clicked && !show.pen && !show.reading_bar_hit(ctx) && !pointer_on_media_bar(ctx, ui, doc, show, now) {
+    } else if clicked && !show.pen && !show.reading_bar_hit(ctx) && !pointer_on_media_bar(ctx, ui, doc, show, &app.media, now) {
         if show.ended {
             out.keep = false;
         } else if show.blank.is_some() {
@@ -268,11 +268,7 @@ fn begin_slide(app: &mut SlideApp, show: &Show, f: &Fr, size: (u32, u32)) -> Sl 
     let plays = show.state.trigger_plays();
     let stamps = show.state.trigger_stamps();
     let media = crate::media::slide_media(doc, idx);
-    let hidden: Vec<ShapeId> = media
-        .iter()
-        .filter(|(id, _, clip)| clip.hide_while_not_playing && !app.media.status(*id).is_some_and(|s| s.state != deckcraft_media::PlayState::Ended))
-        .map(|m| m.0)
-        .collect();
+    let hidden: Vec<ShapeId> = media.iter().filter(|(id, _, clip)| app.media.hidden(*id, clip)).map(|m| m.0).collect();
     let gifs = app.media.gifs(doc_uid, doc, idx, now, &app.session.gif_paused);
     let times: Vec<_> = gifs.iter().map(|g| (g.id, g.t)).collect();
     crate::media::gif_repaint(ctx, &gifs);
@@ -494,7 +490,7 @@ fn draw_media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, f: &Fr,
                 }
             }
         }
-        if let Some((id, clip, bar)) = media_bar_target(ctx, doc, show, srect).filter(|_| show.pointer_awake(now)) {
+        if let Some((id, clip, bar)) = media_bar_target(ctx, doc, show, &app.media, srect).filter(|_| show.pointer_awake(now)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
             let action = {
                 let status = app.media.status(id);
